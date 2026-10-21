@@ -1,0 +1,400 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Local Coding Agent</title>
+<style>
+  :root {
+    --bg: #1e1f22; --fg: #dfe1e5; --editor: #2b2d30; --border: #43454a; --accent: #3574f0;
+    --font-size: 13px; --ui-font: -apple-system, "Segoe UI", system-ui, sans-serif;
+    --add-bg: rgba(87,150,92,.22); --del-bg: rgba(200,70,70,.22);
+    --ok: #5fb865; --bad: #e5534b; --warn: #d9a343;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: var(--font-size)/1.5 var(--ui-font); display: flex; flex-direction: column; overflow: hidden; }
+  .muted { color: color-mix(in srgb, var(--fg) 55%, transparent); }
+
+  header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  header .title { font-weight: 600; letter-spacing: .2px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+  header .dot.off { background: var(--bad); }
+  select, button, textarea { font: inherit; color: inherit; }
+  select { background: var(--editor); border: 1px solid var(--border); border-radius: 6px; padding: 3px 6px; max-width: 160px; }
+  .icon-btn { background: none; border: 1px solid transparent; border-radius: 6px; padding: 3px 7px; cursor: pointer; opacity: .8; }
+  .icon-btn:hover { background: color-mix(in srgb, var(--fg) 12%, transparent); opacity: 1; }
+
+  #chat { flex: 1; overflow-y: auto; padding: 12px 10px 4px; scroll-behavior: smooth; }
+  .empty { text-align: center; margin: 8vh 10px 0; }
+  .empty h2 { margin: 0 0 4px; font-size: 1.25em; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 14px; }
+  .chip { border: 1px solid var(--border); background: var(--editor); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
+  .chip:hover { border-color: var(--accent); }
+
+  .msg { margin: 0 0 12px; display: flex; flex-direction: column; }
+  .msg.user .bubble { align-self: flex-end; background: color-mix(in srgb, var(--accent) 28%, var(--editor)); border-radius: 12px 12px 2px 12px; padding: 6px 10px; max-width: 92%; white-space: pre-wrap; word-wrap: break-word; }
+  .msg.assistant .bubble { word-wrap: break-word; }
+  .msg.assistant .bubble p { margin: 0 0 8px; }
+  .msg.assistant .bubble ul { margin: 0 0 8px; padding-left: 20px; }
+  .msg.assistant .bubble h1, .msg.assistant .bubble h2, .msg.assistant .bubble h3 { margin: 10px 0 4px; font-size: 1.05em; }
+  code { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: .92em; }
+  :not(pre) > code { background: color-mix(in srgb, var(--fg) 14%, transparent); padding: 0 4px; border-radius: 4px; }
+  pre { margin: 6px 0 10px; background: var(--editor); border: 1px solid var(--border); border-radius: 8px; overflow-x: auto; position: relative; }
+  pre code { display: block; padding: 8px 10px; white-space: pre; }
+  pre .copy { position: absolute; top: 4px; right: 4px; font-size: 11px; padding: 1px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--bg); cursor: pointer; opacity: 0; }
+  pre:hover .copy { opacity: 1; }
+  .status { font-size: .9em; margin: 0 0 8px; }
+  .status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--accent); animation: pulse 1s infinite; }
+  .status.done::before { animation: none; background: var(--ok); }
+  @keyframes pulse { 50% { opacity: .25; } }
+  .error { border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 14%, transparent); border-radius: 8px; padding: 6px 10px; margin: 0 0 12px; }
+
+  /* proposal cards */
+  .card { border: 1px solid var(--border); border-radius: 10px; margin: 2px 0 12px; overflow: hidden; background: var(--editor); }
+  .card.pending { border-color: var(--accent); }
+  .card-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  .card-head .kind { font-size: .8em; text-transform: uppercase; letter-spacing: .6px; padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 30%, transparent); }
+  .card-head .path { flex: 1; font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: .92em; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-head .path:hover { text-decoration: underline; }
+  .stat-add { color: var(--ok); } .stat-del { color: var(--bad); }
+  .diff { font-family: "JetBrains Mono", Menlo, Consolas, monospace; font-size: .9em; max-height: 260px; overflow: auto; padding: 4px 0; }
+  .diff div { padding: 0 10px; white-space: pre; }
+  .diff .add { background: var(--add-bg); } .diff .del { background: var(--del-bg); }
+  .cmd { font-family: "JetBrains Mono", Menlo, Consolas, monospace; padding: 8px 10px; white-space: pre-wrap; word-break: break-all; }
+  .cmd::before { content: "$ "; color: var(--ok); }
+  .out { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; max-height: 140px; font-size: .88em; }
+  .card-foot { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--border); }
+  .card-foot .spacer { flex: 1; }
+  .badge { font-size: .85em; font-weight: 600; }
+  .badge.applied, .badge.ran { color: var(--ok); } .badge.rejected, .badge.undone { color: var(--warn); } .badge.failed, .badge.undoFailed { color: var(--bad); }
+  button.btn { border: 1px solid var(--border); background: var(--bg); border-radius: 6px; padding: 3px 12px; cursor: pointer; }
+  button.btn:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.danger { color: var(--bad); border-color: var(--bad); }
+  button.undo { background: color-mix(in srgb, var(--warn) 22%, var(--bg)); border-color: var(--warn); font-weight: 600; }
+  .note { padding: 0 10px 6px; font-size: .9em; color: var(--bad); }
+
+  footer { border-top: 1px solid var(--border); padding: 8px 10px 10px; }
+  .composer { background: var(--editor); border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; }
+  .composer:focus-within { border-color: var(--accent); }
+  textarea { width: 100%; resize: none; border: 0; outline: 0; background: transparent; min-height: 40px; max-height: 160px; }
+  .bar { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+  .seg button { border: 0; background: transparent; padding: 2px 10px; cursor: pointer; }
+  .seg button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  label.chk { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  .bar .spacer { flex: 1; }
+  #sendBtn { border-radius: 7px; padding: 3px 14px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
+  #sendBtn.stop { background: var(--bad); }
+  .hint { font-size: .85em; margin-top: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="title"><span class="dot off" id="dot"></span>Local Coding Agent</div>
+  <select id="model" title="Model"></select>
+  <button class="icon-btn" id="refresh" title="Refresh models">&#x21bb;</button>
+  <button class="icon-btn" id="newChat" title="New chat">&#xff0b;</button>
+</header>
+
+<div id="chat"></div>
+
+<footer>
+  <div class="composer">
+    <textarea id="input" rows="2" placeholder="Ask about your project, or tell the agent what to build..."></textarea>
+    <div class="bar">
+      <div class="seg" id="modeSeg" title="Ask: read-only. Agent: edits files and runs commands (each needs your approval)">
+        <button data-mode="ask" id="modeAsk">Ask</button><button data-mode="agent" id="modeAgent">Agent</button>
+      </div>
+      <label class="chk muted"><input type="checkbox" id="inclActive"> Active file</label>
+      <span class="spacer"></span>
+      <button id="sendBtn">Send</button>
+    </div>
+  </div>
+  <div class="hint muted" id="hint"></div>
+</footer>
+
+<script>
+/*__BRIDGE__*/
+(function () {
+  var send = function (obj) { if (window.__send) window.__send(JSON.stringify(obj)); };
+  var $ = function (id) { return document.getElementById(id); };
+  var chat = $('chat'), input = $('input'), sendBtn = $('sendBtn'), modelSel = $('model');
+  var mode = 'ask', busy = false, current = null, currentRaw = '', renderQueued = false, statusEl = null;
+  var cards = {};
+
+  // ---------------------------------------------------------------- theme
+  window.setTheme = function (t) {
+    var r = document.documentElement.style;
+    for (var k in t) { r.setProperty('--' + k, t[k]); }
+  };
+
+  // ---------------------------------------------------------------- helpers
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+  function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function scrollDown() { chat.scrollTop = chat.scrollHeight; }
+  function nearBottom() { return chat.scrollHeight - chat.scrollTop - chat.clientHeight < 80; }
+
+  function inline(s) {
+    s = esc(s);
+    s = s.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+    return s;
+  }
+
+  function markdown(src) {
+    var out = [], lines = src.split('\n'), i = 0, para = [], list = [];
+    function flushPara() { if (para.length) { out.push('<p>' + inline(para.join('<br>\u0000')).replace(/&lt;br&gt;\u0000/g, '<br>') + '</p>'); para = []; } }
+    function flushList() { if (list.length) { out.push('<ul>' + list.map(function (x) { return '<li>' + inline(x) + '</li>'; }).join('') + '</ul>'); list = []; } }
+    while (i < lines.length) {
+      var line = lines[i], m;
+      if ((m = /^```\s*([\w+-]*)\s*$/.exec(line))) {
+        flushPara(); flushList();
+        var code = [];
+        i++;
+        while (i < lines.length && !/^```\s*$/.test(lines[i])) { code.push(lines[i]); i++; }
+        out.push('<pre><button class="copy" data-copy="1">Copy</button><code>' + esc(code.join('\n')) + '</code></pre>');
+        i++;
+        continue;
+      }
+      if ((m = /^(#{1,3})\s+(.*)$/.exec(line))) { flushPara(); flushList(); out.push('<h' + m[1].length + '>' + inline(m[2]) + '</h' + m[1].length + '>'); i++; continue; }
+      if ((m = /^\s*[-*]\s+(.*)$/.exec(line))) { flushPara(); list.push(m[1]); i++; continue; }
+      if (/^\s*$/.test(line)) { flushPara(); flushList(); i++; continue; }
+      flushList(); para.push(line); i++;
+    }
+    flushPara(); flushList();
+    return out.join('');
+  }
+
+  chat.addEventListener('click', function (e) {
+    var t = e.target;
+    if (t && t.getAttribute && t.getAttribute('data-copy')) {
+      var code = t.parentNode.querySelector('code');
+      send({ type: 'copy', text: code.textContent });
+      t.textContent = 'Copied';
+      setTimeout(function () { t.textContent = 'Copy'; }, 1200);
+    }
+  });
+
+  // ---------------------------------------------------------------- messages
+  function clearEmpty() { var e = chat.querySelector('.empty'); if (e) e.remove(); }
+
+  function addUser(text) {
+    clearEmpty();
+    var m = el('div', 'msg user'); m.appendChild(el('div', 'bubble', text)); chat.appendChild(m); scrollDown();
+  }
+
+  function startAssistant() {
+    var m = el('div', 'msg assistant'); var b = el('div', 'bubble'); m.appendChild(b); chat.appendChild(m);
+    current = b; currentRaw = '';
+  }
+
+  function renderCurrent() {
+    renderQueued = false;
+    if (!current) return;
+    var follow = nearBottom();
+    current.innerHTML = markdown(currentRaw);
+    if (follow) scrollDown();
+  }
+
+  function setStatus(text) {
+    if (!text) { if (statusEl) { statusEl.remove(); statusEl = null; } return; }
+    if (!statusEl) { statusEl = el('div', 'status muted'); }
+    statusEl.textContent = text;
+    chat.appendChild(statusEl);
+    scrollDown();
+  }
+
+  function setBusy(b) {
+    busy = b;
+    sendBtn.textContent = b ? 'Stop' : 'Send';
+    sendBtn.className = b ? 'stop' : '';
+    if (!b) setStatus(null);
+  }
+
+  // ---------------------------------------------------------------- proposal cards
+  function addProposal(p) {
+    clearEmpty();
+    current = null;
+    setStatus(null);
+    var card = el('div', 'card pending');
+    var head = el('div', 'card-head');
+    var kindLabel = p.kind === 'edit' ? 'Edit' : p.kind === 'create' ? 'New file' : 'Command';
+    head.appendChild(el('span', 'kind', kindLabel));
+    if (p.path) {
+      var path = el('span', 'path', p.path); path.title = 'Open in editor';
+      path.addEventListener('click', function () { send({ type: 'openFile', path: p.path }); });
+      head.appendChild(path);
+      var stat = el('span'); stat.innerHTML = '<span class="stat-add">+' + p.added + '</span> <span class="stat-del">&minus;' + p.removed + '</span>';
+      head.appendChild(stat);
+    } else {
+      head.appendChild(el('span', 'path muted', 'Runs in the project root'));
+    }
+    card.appendChild(head);
+
+    if (p.kind === 'command') {
+      card.appendChild(el('div', 'cmd', p.command));
+    } else {
+      var diff = el('div', 'diff');
+      p.preview.forEach(function (l) {
+        var d = el('div', l.charAt(0) === '+' ? 'add' : l.charAt(0) === '-' ? 'del' : '');
+        d.textContent = (l.charAt(0) === ' ' ? ' ' : l.charAt(0)) + ' ' + l.substring(1);
+        diff.appendChild(d);
+      });
+      card.appendChild(diff);
+    }
+    var foot = el('div', 'card-foot');
+    card.appendChild(foot);
+    chat.appendChild(card);
+    cards[p.id] = { card: card, foot: foot, p: p };
+    renderFoot(p.id, 'pending', '');
+    scrollDown();
+  }
+
+  function setOut(id, text) {
+    var c = cards[id]; if (!c) return;
+    var code = c.card.querySelector('.out code');
+    if (!code) {
+      var pre = el('pre', 'out'); code = el('code'); pre.appendChild(code);
+      c.card.insertBefore(pre, c.foot);
+    }
+    var pre2 = code.parentNode, follow = pre2.scrollHeight - pre2.scrollTop - pre2.clientHeight < 30;
+    code.textContent = text;
+    if (follow) pre2.scrollTop = pre2.scrollHeight;
+  }
+
+  function btn(label, cls, fn) { var b = el('button', 'btn ' + (cls || ''), label); b.addEventListener('click', fn); return b; }
+
+  function renderFoot(id, state, detail) {
+    var c = cards[id]; if (!c) return;
+    var p = c.p, foot = c.foot;
+    foot.innerHTML = '';
+    c.card.className = 'card' + (state === 'pending' ? ' pending' : '');
+    var old = c.card.querySelector('.note'); if (old) old.remove();
+    var oldOut = c.card.querySelector('.out'); if (oldOut && state === 'pending') oldOut.remove();
+
+    if (state === 'pending') {
+      foot.appendChild(btn(p.kind === 'command' ? 'Run' : 'Approve', 'primary', function () { send({ type: 'approve', id: id }); foot.innerHTML = '<span class="muted">Working...</span>'; }));
+      foot.appendChild(btn('Reject', 'danger', function () { send({ type: 'reject', id: id }); }));
+      foot.appendChild(el('span', 'spacer'));
+      if (p.kind === 'edit') foot.appendChild(btn('View full diff', '', function () { send({ type: 'openDiff', id: id }); }));
+      return;
+    }
+    var labels = { applied: 'Applied', rejected: 'Rejected', undone: 'Undone', failed: 'Failed', undoFailed: 'Applied (undo failed)', running: 'Running...', background: 'Running in background', stopped: 'Stopped', terminal: 'Running in the Terminal tab', ran: 'Finished' };
+    var badge = el('span', 'badge ' + state, labels[state] || state);
+    foot.appendChild(badge);
+    foot.appendChild(el('span', 'spacer'));
+    if (state === 'running' || state === 'background') {
+      foot.appendChild(btn('Stop', 'danger', function () { send({ type: 'stopCommand', id: id }); }));
+    }
+    if (state === 'background' && detail) setOut(id, detail);
+    if (state === 'applied' || state === 'undoFailed') {
+      if (p.kind === 'edit') foot.appendChild(btn('View full diff', '', function () { send({ type: 'openDiff', id: id }); }));
+      foot.appendChild(btn('Undo', 'undo', function () { send({ type: 'undo', id: id }); }));
+    }
+    if (state === 'undoFailed' || state === 'failed') {
+      var n = el('div', 'note', detail); c.card.insertBefore(n, foot);
+    }
+    if (state === 'ran') {
+      var lines = detail.split('\n'); var status = lines.shift();
+      badge.textContent = 'Finished - ' + status;
+      setOut(id, lines.join('\n').trim() || '(no output)');
+    }
+  }
+
+  // ---------------------------------------------------------------- events from the IDE
+  window.agentEvent = function (e) {
+    switch (e.type) {
+      case 'init':
+        setModels(e.models, e.model, e.online);
+        setMode(e.mode);
+        $('inclActive').checked = !!e.includeActive;
+        $('hint').textContent = e.root ? 'Project: ' + e.root : '';
+        break;
+      case 'models': setModels(e.models, e.model, e.online); break;
+      case 'prompt': // started from an IDE action
+        setMode(e.mode); addUser(e.text); setBusy(true); startAssistant(); setStatus('Thinking...'); break;
+      case 'token':
+        if (!current) startAssistant();
+        setStatus(null);
+        currentRaw += e.text;
+        if (!renderQueued) { renderQueued = true; requestAnimationFrame(renderCurrent); }
+        break;
+      case 'newSegment': renderCurrent(); current = null; break;
+      case 'status': setStatus(e.text); break;
+      case 'proposal': addProposal(e.proposal); break;
+      case 'proposalState': renderFoot(e.id, e.state, e.detail || ''); break;
+      case 'proposalOutput': setOut(e.id, e.text); break;
+      case 'error':
+        renderCurrent(); current = null; setStatus(null);
+        var er = el('div', 'error'); er.textContent = e.message; chat.appendChild(er); scrollDown(); break;
+      case 'done':
+        renderCurrent(); current = null; setBusy(false);
+        Object.keys(cards).forEach(function (id) { // anything still pending was cancelled
+          if (cards[id].foot.querySelector('.primary')) renderFoot(id, 'rejected', '');
+        });
+        break;
+      case 'cleared': chat.innerHTML = ''; cards = {}; current = null; showEmpty(); setBusy(false); break;
+    }
+  };
+
+  function setModels(models, selected, online) {
+    $('dot').className = 'dot' + (online ? '' : ' off');
+    $('dot').title = online ? 'Ollama connected' : 'Cannot reach Ollama';
+    modelSel.innerHTML = '';
+    var list = models.slice();
+    if (selected && list.indexOf(selected) < 0) list.unshift(selected);
+    list.forEach(function (m) { var o = el('option', null, m); o.value = m; modelSel.appendChild(o); });
+    if (selected) modelSel.value = selected;
+  }
+
+  function setMode(m) {
+    mode = m === 'agent' ? 'agent' : 'ask';
+    $('modeAsk').className = mode === 'ask' ? 'on' : '';
+    $('modeAgent').className = mode === 'agent' ? 'on' : '';
+    input.placeholder = mode === 'agent'
+      ? 'Tell the agent what to build or change. You approve every edit and command.'
+      : 'Ask about your project (read-only)...';
+  }
+
+  function showEmpty() {
+    var d = el('div', 'empty');
+    d.innerHTML = '<h2>Local Coding Agent</h2><div class="muted">Runs on your machine with Ollama. Nothing leaves your computer.</div>';
+    var chips = el('div', 'chips');
+    ['Explain this project', 'Find bugs in the active file', 'Add unit tests for the active file'].forEach(function (t) {
+      var c = el('span', 'chip', t); c.addEventListener('click', function () { input.value = t; input.focus(); }); chips.appendChild(c);
+    });
+    d.appendChild(chips);
+    chat.appendChild(d);
+  }
+
+  // ---------------------------------------------------------------- user actions
+  function submit() {
+    if (busy) { send({ type: 'stop' }); return; }
+    var text = input.value.trim();
+    if (!text) return;
+    input.value = ''; autosize();
+    addUser(text); setBusy(true); startAssistant(); setStatus('Thinking...');
+    send({ type: 'send', text: text, mode: mode, model: modelSel.value, includeActive: $('inclActive').checked });
+  }
+
+  function autosize() { input.style.height = 'auto'; input.style.height = Math.min(160, input.scrollHeight) + 'px'; }
+  input.addEventListener('input', autosize);
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+  });
+  sendBtn.addEventListener('click', submit);
+  $('modeAsk').addEventListener('click', function () { setMode('ask'); send({ type: 'setMode', mode: 'ask' }); });
+  $('modeAgent').addEventListener('click', function () { setMode('agent'); send({ type: 'setMode', mode: 'agent' }); });
+  modelSel.addEventListener('change', function () { send({ type: 'setModel', model: modelSel.value }); });
+  $('refresh').addEventListener('click', function () { send({ type: 'refreshModels' }); });
+  $('newChat').addEventListener('click', function () { send({ type: 'newChat' }); });
+  $('inclActive').addEventListener('change', function () { send({ type: 'setIncludeActive', value: $('inclActive').checked }); });
+
+  showEmpty();
+  setMode('ask');
+  send({ type: 'ready' });
+})();
+</script>
+</body>
+</html>

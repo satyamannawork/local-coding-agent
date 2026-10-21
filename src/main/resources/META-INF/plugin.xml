@@ -1,0 +1,61 @@
+<idea-plugin>
+    <id>dev.localagent.codingagent</id>
+    <name>Local Coding Agent</name>
+    <vendor>local-coding-agent-dev</vendor>
+    <version>0.1.0</version>
+
+    <description><![CDATA[
+        A coding assistant that runs entirely on your machine with <b>Ollama</b> (Qwen3-Coder, Qwen3, gpt-oss, ...).
+        <ul>
+          <li><b>Chat tool window</b> on the right with streaming answers and a model picker.</li>
+          <li><b>Ask mode</b>: read-only. The assistant explores your project (lists and reads files) and explains it.</li>
+          <li><b>Agent mode</b>: precise find/replace edits, new files and terminal commands. Every change is shown as a
+              diff card with <b>Approve / Reject</b>, and applied edits get an obvious <b>Undo</b>.</li>
+          <li>Edits go through the editor, so they also appear in the normal IDE undo history.</li>
+        </ul>
+        Nothing leaves your computer. Requires a running Ollama server.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>org.jetbrains.plugins.terminal</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="Local Coding Agent"
+                    anchor="right"
+                    icon="/icons/toolWindow.svg"
+                    factoryClass="dev.localagent.ide.AgentToolWindowFactory"/>
+        <applicationService serviceImplementation="dev.localagent.ide.AgentSettings"/>
+        <applicationConfigurable parentId="tools"
+                                 instance="dev.localagent.ide.AgentConfigurable"
+                                 id="dev.localagent.settings"
+                                 displayName="Local Coding Agent"/>
+        <notificationGroup id="Local Coding Agent" displayType="BALLOON"/>
+    </extensions>
+
+    <actions>
+        <group id="LocalCodingAgent.Menu" text="Local Coding Agent" popup="true" icon="/icons/toolWindow.svg">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="LocalCodingAgent.Open"
+                    class="dev.localagent.ide.AgentActions$OpenAction"
+                    text="Open Local Coding Agent"
+                    description="Show the Local Coding Agent chat"/>
+            <action id="LocalCodingAgent.NewChat"
+                    class="dev.localagent.ide.AgentActions$NewChatAction"
+                    text="New Chat"
+                    description="Clear the conversation and start over"/>
+            <action id="LocalCodingAgent.SelectModel"
+                    class="dev.localagent.ide.AgentActions$SelectModelAction"
+                    text="Select Model..."
+                    description="Choose which Ollama model to use"/>
+            <separator/>
+            <action id="LocalCodingAgent.OptimizeAndTest"
+                    class="dev.localagent.ide.AgentActions$OptimizeAndTestAction"
+                    text="Optimize File &amp; Generate Tests"
+                    description="Ask the agent to optimise the active file and write tests for it"/>
+            <action id="LocalCodingAgent.RaisePR"
+                    class="dev.localagent.ide.AgentActions$RaisePrAction"
+                    text="Raise Pull Request..."
+                    description="Create a branch, commit, push and open a pull request with the gh CLI"/>
+        </group>
+    </actions>
+</idea-plugin>
