@@ -18,6 +18,9 @@
 
     <depends>com.intellij.modules.platform</depends>
     <depends>org.jetbrains.plugins.terminal</depends>
+    <!-- Since 2026.2 JCEF lives in its own bundled plugin and must be declared. Optional so IDEs older
+         than 2025.3.1 (which have no such module) still load the plugin. -->
+    <depends optional="true" config-file="jcef-dependency.xml">com.intellij.modules.jcef</depends>
 
     <extensions defaultExtensionNs="com.intellij">
         <toolWindow id="Local Coding Agent"

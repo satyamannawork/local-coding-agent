@@ -1,0 +1,3 @@
+<idea-plugin>
+    <!-- intentionally empty: only declares the optional JCEF dependency -->
+</idea-plugin>
