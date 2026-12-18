@@ -56,6 +56,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
     private final JBCefBrowser browser;
     private final Agent agent;
     private final Map<String, Proposal> proposals = new ConcurrentHashMap<>();
+    private final ChatHistoryStore store;
 
     private volatile String mode;
     private volatile boolean includeActive;
@@ -65,11 +66,16 @@ public final class ChatPanel implements Disposable, Agent.Events {
     public ChatPanel(Project project, Disposable parent) {
         this.project = project;
         AgentSettings.State s = AgentSettings.getInstance().getState();
-        this.mode = "agent".equals(s.defaultMode) ? "agent" : "ask";
+        this.store = ChatHistoryStore.getInstance(project);
+        // keep the mode the user last picked in this project; the settings default is only for a first start
+        String saved = store.mode();
+        String initial = saved != null ? saved : s.defaultMode;
+        this.mode = "agent".equals(initial) ? "agent" : "ask";
         this.includeActive = s.includeActiveFile;
 
         String base = project.getBasePath() == null ? System.getProperty("user.home") : project.getBasePath();
         this.agent = new Agent(new IdeWorkspace(project, Path.of(base)), () -> AgentSettings.getInstance().toConfig(), this, new IdeTerminal(project));
+        agent.restoreHistory(store.load(), store.hadAskTurns());
 
         this.browser = new JBCefBrowser();
         Disposer.register(this, browser);
@@ -110,7 +116,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
     /** Show a prompt as if the user typed it and run it. Waits for the page to be ready if needed. */
     public void submitPrompt(String text, String promptMode, boolean withActiveFile) {
         Runnable go = () -> {
-            this.mode = promptMode;
+            setModeInternal(promptMode);
             emit(Json.obj("type", "prompt", "text", text, "mode", promptMode));
             ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, promptMode, currentModel(), withActiveFile));
         };
@@ -120,6 +126,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
 
     public void newChat() {
         agent.reset();
+        store.clear();
         proposals.clear();
         emit(Json.obj("type", "cleared"));
     }
@@ -144,6 +151,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 ready = true;
                 pushTheme();
                 refreshModels();
+                pushRestoredChat();
                 Runnable r = afterReady;
                 afterReady = null;
                 if (r != null) r.run();
@@ -154,7 +162,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 String model = Json.str(m, "model");
                 boolean withActive = Json.bool(m, "includeActive", false);
                 if (model != null && !model.isEmpty()) AgentSettings.getInstance().getState().model = model;
-                this.mode = sendMode;
+                setModeInternal(sendMode);
                 final String useModel = currentModel();
                 ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, sendMode, useModel, withActive));
                 break;
@@ -173,7 +181,10 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 break;
             case "undo": {
                 String id = Json.str(m, "id");
-                ApplicationManager.getApplication().executeOnPooledThread(() -> agent.undo(id));
+                ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                    agent.undo(id);
+                    saveSession();
+                });
                 break;
             }
             case "newChat":
@@ -183,7 +194,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 AgentSettings.getInstance().getState().model = Json.str(m, "model");
                 break;
             case "setMode":
-                this.mode = Json.str(m, "mode");
+                setModeInternal(Json.str(m, "mode"));
                 break;
             case "setIncludeActive":
                 this.includeActive = Json.bool(m, "value", false);
@@ -203,6 +214,37 @@ public final class ChatPanel implements Disposable, Agent.Events {
             default:
                 break;
         }
+    }
+
+    private void setModeInternal(String m) {
+        this.mode = "agent".equals(m) ? "agent" : "ask";
+        store.setMode(this.mode);
+    }
+
+    private void saveSession() {
+        store.save(agent.historySnapshot(), agent.hadAskTurns());
+    }
+
+    /** Shows the saved conversation again after the panel was re-created or the IDE restarted. */
+    private void pushRestoredChat() {
+        List<Object> shown = new ArrayList<>();
+        for (Map<String, Object> m : agent.historySnapshot()) {
+            String role = Json.str(m, "role");
+            String text = Json.str(m, "content");
+            if (text == null || text.isBlank()) continue;
+            if ("user".equals(role)) {
+                if (text.startsWith("(")) continue; // internal notes (undo, nudges)
+                if (text.startsWith("Active file: ")) {
+                    // drop the attached file content, keep what the user typed
+                    int end = text.indexOf("\n```\n\n");
+                    if (end >= 0) text = text.substring(end + 6);
+                }
+                shown.add(Json.obj("role", "user", "text", text));
+            } else if ("assistant".equals(role)) {
+                shown.add(Json.obj("role", "assistant", "text", text));
+            }
+        }
+        if (!shown.isEmpty()) emit(Json.obj("type", "restore", "messages", shown));
     }
 
     private void runTurn(String text, String turnMode, String model, boolean withActive) {
@@ -350,6 +392,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
 
     @Override
     public void done() {
+        saveSession();
         emit(Json.obj("type", "done"));
     }
 

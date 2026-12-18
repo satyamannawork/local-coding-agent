@@ -28,6 +28,7 @@
                     icon="/icons/toolWindow.svg"
                     factoryClass="dev.localagent.ide.AgentToolWindowFactory"/>
         <applicationService serviceImplementation="dev.localagent.ide.AgentSettings"/>
+        <projectService serviceImplementation="dev.localagent.ide.ChatHistoryStore"/>
         <applicationConfigurable parentId="tools"
                                  instance="dev.localagent.ide.AgentConfigurable"
                                  id="dev.localagent.settings"

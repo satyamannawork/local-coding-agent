@@ -334,6 +334,55 @@ public class CoreSmokeTest {
         agent4.send("m", Agent.Mode.ASK, "hi", null, null);
         check(rec4.errors.size() == 1 && rec4.errors.get(0).contains("Cannot reach Ollama"), "friendly error when Ollama is down: " + rec4.errors);
 
+        // ---- "Let me check X:" without a tool call -> nudged to make the call ----
+        check(Agent.announcesNextStep("I'll check the Task model.\nLet me check the service directory:"), "announce: trailing colon");
+        check(Agent.announcesNextStep("Now I'll read TaskService.java"), "announce: now I'll");
+        check(!Agent.announcesNextStep("I changed the greeting in Hello.java."), "announce: summary is final");
+        check(!Agent.announcesNextStep("Should I also add tests?"), "announce: question is final");
+        check(!Agent.announcesNextStep("Here it is:\n```java\nint x;\n```"), "announce: code answer is final");
+        Rec rec5 = new Rec();
+        Agent agent5 = new Agent(ws, CoreSmokeTest::cfg, rec5); rec5.agent = agent5;
+        int before5 = requests.size();
+        script.add(r -> text("Let me check the service directory:"));
+        script.add(r -> toolCall("list_workspace_files", Json.obj()));
+        script.add(r -> text("All good."));
+        agent5.send("qwen3:14b", Agent.Mode.AGENT, "look around", null, null);
+        check(requests.size() - before5 == 3, "nudge: model asked again after announcing (" + (requests.size() - before5) + " requests)");
+        check(lastToolMessage().contains("src/main/Hello.java"), "nudge: the tool was then called");
+        // the same reply in Ask mode is not nudged
+        int before6 = requests.size();
+        script.add(r -> text("Let me check the service directory:"));
+        agent5.send("qwen3:14b", Agent.Mode.ASK, "look", null, null);
+        check(requests.size() - before6 == 1, "nudge: not in Ask mode");
+
+        // ---- Ask turns earlier in the chat -> Agent mode is told it can edit now ----
+        script.add(r -> text("done"));
+        agent5.send("qwen3:14b", Agent.Mode.AGENT, "now edit", null, null);
+        String sys = Json.str(Json.asObj(Json.asList(requests.get(requests.size() - 1).get("messages")).get(0)), "content");
+        check(sys.contains("You are now in AGENT mode"), "mode switch note in system prompt");
+
+        // ---- history is kept inside the context window ----
+        List<Map<String, Object>> hist = new ArrayList<>();
+        String big = "x".repeat(5000);
+        for (int i = 0; i < 10; i++) {
+            hist.add(Json.obj("role", "user", "content", "turn " + i));
+            hist.add(Json.obj("role", "assistant", "content", "", "tool_calls", List.of(Json.obj("function", Json.obj("name", "read_file")))));
+            hist.add(Json.obj("role", "tool", "tool_name", "read_file", "content", big));
+            hist.add(Json.obj("role", "assistant", "content", "ok " + i));
+        }
+        List<Map<String, Object>> fit = Agent.fitHistory(hist, 1_000_000, 0);
+        check(fit.size() == hist.size() && Json.str(fit.get(2), "content").length() < 2000
+                && Json.str(fit.get(38), "content").length() == 5000, "fit: old tool output shortened, recent kept");
+        fit = Agent.fitHistory(hist, 3000, 1000);
+        check(fit.size() < hist.size() && "user".equals(fit.get(0).get("role"))
+                && "ok 9".equals(Json.str(fit.get(fit.size() - 1), "content")), "fit: oldest turns dropped at a user message");
+        check(hist.size() == 40 && Json.str(hist.get(2), "content").length() == 5000, "fit: original history untouched");
+
+        // ---- history snapshot / restore ----
+        Agent agent7 = new Agent(ws, CoreSmokeTest::cfg, new Rec());
+        agent7.restoreHistory(agent5.historySnapshot(), true);
+        check(agent7.historySnapshot().size() == agent5.historySnapshot().size() && agent7.hadAskTurns(), "history restored");
+
         server.stop(0);
         System.out.println("\n" + (checks - failures) + "/" + checks + " checks passed");
         System.exit(failures == 0 ? 0 : 1);

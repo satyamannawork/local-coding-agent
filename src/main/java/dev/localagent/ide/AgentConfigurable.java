@@ -42,7 +42,7 @@ public final class AgentConfigurable implements Configurable {
                 .addLabeledComponent("Ollama URL:", url)
                 .addLabeledComponent("Default model:", model)
                 .addLabeledComponent("Keep model loaded (keep_alive):", keepAlive)
-                .addLabeledComponent("Context window (num_ctx, 0 = Ollama default):", numCtx)
+                .addLabeledComponent("Context window (num_ctx tokens, 0 = Ollama default, often only 4096):", numCtx)
                 .addLabeledComponent("Start chats in mode:", mode)
                 .addLabeledComponent("Run commands in IDE Terminal (background = servers only; always = output not visible to the model):", terminal)
                 .addComponent(disableThinking)

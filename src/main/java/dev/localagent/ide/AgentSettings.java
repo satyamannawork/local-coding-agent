@@ -16,7 +16,7 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         public String ollamaUrl = "http://127.0.0.1:11434";
         public String model = "qwen3:14b";
         public String keepAlive = "30m";
-        public int numCtx = 0;
+        public int numCtx = 16384;
         public boolean disableThinking = true;
         public boolean includeActiveFile = true;
         public String defaultMode = "ask";

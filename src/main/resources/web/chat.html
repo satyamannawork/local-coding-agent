@@ -334,6 +334,17 @@
           if (cards[id].foot.querySelector('.primary')) renderFoot(id, 'rejected', '');
         });
         break;
+      case 'restore': // conversation saved from an earlier session
+        if (chat.querySelector('.msg')) break; // already showing a live chat
+        clearEmpty();
+        e.messages.forEach(function (m) {
+          if (m.role === 'user') { addUser(m.text); return; }
+          var am = el('div', 'msg assistant'), b = el('div', 'bubble');
+          b.innerHTML = markdown(m.text); am.appendChild(b); chat.appendChild(am);
+        });
+        chat.appendChild(el('div', 'status done muted', 'Previous session restored. The agent remembers this conversation; use + for a new chat.'));
+        scrollDown();
+        break;
       case 'cleared': chat.innerHTML = ''; cards = {}; current = null; showEmpty(); setBusy(false); break;
     }
   };

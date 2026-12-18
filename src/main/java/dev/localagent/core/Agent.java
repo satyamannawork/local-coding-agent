@@ -45,7 +45,16 @@ public final class Agent {
         void run(String command) throws Exception;
     }
 
-    static final int MAX_TOOL_HOPS = 25;
+    static final int MAX_TOOL_HOPS = 50;
+    /** Times per turn the model is pushed to actually call a tool it only announced ("Let me check X:"). */
+    static final int MAX_NUDGES = 2;
+    /** Tool results older than the last few messages are shortened to this many chars. */
+    static final int OLD_TOOL_RESULT_CHARS = 1500;
+    static final int KEEP_RECENT_MESSAGES = 8;
+    /** Assumed context (tokens) when num_ctx is 0 and Ollama picks its own, usually small, default. */
+    static final int OLLAMA_DEFAULT_CTX = 4096;
+    static final String NUDGE = "(Continue: you described your next step but did not call a tool. "
+            + "Call the tool now instead of describing it. If you are finished, give your final summary.)";
     static final int MAX_CONTEXT_CHARS = 20000;
     static final int MAX_READ_CHARS = 40000;
     static final int MAX_LIST_FILES = 500;
@@ -82,6 +91,10 @@ public final class Agent {
     private final Map<String, CommandRunner.Run> commands = new ConcurrentHashMap<>();
     private final Set<String> stoppedByUser = ConcurrentHashMap.newKeySet();
     private volatile boolean cancelled;
+    /** Set once an Ask-mode turn happened, so Agent mode can tell the model its earlier refusals no longer apply. */
+    private volatile boolean askTurnsSeen;
+    private volatile Mode lastMode;
+    private volatile boolean lastBodyTrimmed;
     /** How long a background command is watched before control returns to the model. */
     static volatile int backgroundWaitSeconds = 20;
 
@@ -110,6 +123,9 @@ public final class Agent {
         }
         cancelled = false;
         try {
+            if (mode == Mode.ASK) askTurnsSeen = true;
+            else if (lastMode == Mode.ASK) askTurnsSeen = true;
+            lastMode = mode;
             StringBuilder content = new StringBuilder();
             if (ctxPath != null && ctxContent != null) {
                 String c = ctxContent.length() > MAX_CONTEXT_CHARS
@@ -174,6 +190,28 @@ public final class Agent {
             history.clear();
         }
         undoLog.clear();
+        askTurnsSeen = false;
+        lastMode = null;
+    }
+
+    /** Copy of the conversation, for saving it between IDE sessions. */
+    public List<Map<String, Object>> historySnapshot() {
+        synchronized (history) {
+            return new ArrayList<>(history);
+        }
+    }
+
+    /** Replace the conversation with a saved one (IDE restart / tool window re-created). */
+    public void restoreHistory(List<Map<String, Object>> saved, boolean hadAskTurns) {
+        synchronized (history) {
+            history.clear();
+            if (saved != null) history.addAll(saved);
+        }
+        askTurnsSeen = hadAskTurns;
+    }
+
+    public boolean hadAskTurns() {
+        return askTurnsSeen;
     }
 
     /** Undo a previously applied edit/creation. Safe to call from any thread. */
@@ -206,6 +244,7 @@ public final class Agent {
     // ------------------------------------------------------------------ loop
 
     private void runLoop(String model, Mode mode) {
+        int nudges = 0;
         for (int hop = 0; hop < MAX_TOOL_HOPS; hop++) {
             if (cancelled) {
                 ev.status("Stopped.");
@@ -229,7 +268,19 @@ public final class Agent {
             synchronized (history) {
                 history.add(assistant);
             }
-            if (r.toolCalls.isEmpty()) return;
+            if (r.toolCalls.isEmpty()) {
+                // Local models often say "Let me check the service directory:" and stop without calling a tool,
+                // which leaves the user typing "ok" to keep it going. Push it to make the call instead.
+                if (mode == Mode.AGENT && nudges < MAX_NUDGES && !cancelled && announcesNextStep(r.content)) {
+                    nudges++;
+                    synchronized (history) {
+                        history.add(Json.obj("role", "user", "content", NUDGE));
+                    }
+                    ev.newSegment();
+                    continue;
+                }
+                return;
+            }
 
             ev.newSegment();
             for (Map<String, Object> tc : r.toolCalls) {
@@ -253,6 +304,9 @@ public final class Agent {
         Config cfg = config.get();
         boolean sendThink = cfg.disableThinking && !thinkUnsupported.contains(model);
         Map<String, Object> body = buildBody(model, mode, cfg, sendThink);
+        if (lastBodyTrimmed) {
+            ev.status("Conversation is long: older messages were left out to fit the model's context window");
+        }
         try {
             return OllamaClient.chat(cfg.ollamaUrl, body, ev::token, stream);
         } catch (OllamaClient.OllamaException e) {
@@ -266,16 +320,22 @@ public final class Agent {
     }
 
     private Map<String, Object> buildBody(String model, Mode mode, Config cfg, boolean sendThink) {
+        List<Object> tools = toolDefinitions(mode);
+        String sys = systemPrompt(mode, false);
+        int ctxTokens = cfg.numCtx > 0 ? cfg.numCtx : OLLAMA_DEFAULT_CTX;
+        int fixedChars = sys.length() + Json.stringify(tools).length() + 400;
+        List<Map<String, Object>> snapshot = historySnapshot();
+        List<Map<String, Object>> fitted = fitHistory(snapshot, ctxTokens, fixedChars);
+        boolean trimmed = fitted.size() < snapshot.size();
         List<Object> messages = new ArrayList<>();
-        messages.add(Json.obj("role", "system", "content", systemPrompt(mode)));
-        synchronized (history) {
-            messages.addAll(history);
-        }
+        messages.add(Json.obj("role", "system", "content", trimmed ? systemPrompt(mode, true) : sys));
+        messages.addAll(fitted);
         Map<String, Object> body = Json.obj(
                 "model", model,
                 "messages", messages,
                 "stream", Boolean.TRUE,
-                "tools", toolDefinitions(mode));
+                "tools", tools);
+        lastBodyTrimmed = trimmed;
         if (cfg.keepAlive != null && !cfg.keepAlive.isBlank()) {
             String k = cfg.keepAlive.trim();
             // Ollama accepts a duration string ("30m") or a number of seconds (-1 = forever)
@@ -290,6 +350,63 @@ public final class Agent {
         if (cfg.numCtx > 0) body.put("options", Json.obj("num_ctx", cfg.numCtx));
         if (sendThink) body.put("think", Boolean.FALSE);
         return body;
+    }
+
+    private static int size(Map<String, Object> m) {
+        Object c = m.get("content");
+        int n = c == null ? 0 : c.toString().length();
+        Object tc = m.get("tool_calls");
+        if (tc != null) n += Json.stringify(tc).length();
+        return n + 20;
+    }
+
+    /**
+     * Keeps the conversation inside the model's context window. Ollama silently drops the oldest messages
+     * when the prompt is too long, which makes the model lose track of the task, so we do it ourselves:
+     * old tool output (file contents, command logs) is shortened first, then whole old turns are dropped,
+     * always cutting at a user message so tool calls stay paired with their results.
+     */
+    static List<Map<String, Object>> fitHistory(List<Map<String, Object>> hist, int ctxTokens, int fixedChars) {
+        int n = hist.size();
+        List<Map<String, Object>> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            Map<String, Object> m = hist.get(i);
+            if (i < n - KEEP_RECENT_MESSAGES && "tool".equals(m.get("role"))) {
+                String c = Json.str(m, "content");
+                if (c != null && c.length() > OLD_TOOL_RESULT_CHARS) {
+                    Map<String, Object> copy = new LinkedHashMap<>(m);
+                    copy.put("content", c.substring(0, OLD_TOOL_RESULT_CHARS)
+                            + "\n...(older tool output shortened to save context; call the tool again if you need it)");
+                    m = copy;
+                }
+            }
+            out.add(m);
+        }
+        // ~3 characters per token is a conservative estimate for code
+        long budget = (long) ctxTokens * 3 - fixedChars;
+        long total = 0;
+        for (Map<String, Object> m : out) total += size(m);
+        int start = 0;
+        while (total > budget) {
+            int next = start + 1;
+            while (next < out.size() && !"user".equals(out.get(next).get("role"))) next++;
+            if (next >= out.size()) break; // never drop the current turn
+            for (int k = start; k < next; k++) total -= size(out.get(k));
+            start = next;
+        }
+        return start == 0 ? out : new ArrayList<>(out.subList(start, out.size()));
+    }
+
+    /** True when a reply without tool calls ends by announcing a next step ("Let me check X:", "I'll read Y."). */
+    static boolean announcesNextStep(String content) {
+        if (content == null) return false;
+        String t = content.replaceAll("(?s)<think>.*?</think>", "").trim();
+        if (t.isEmpty() || t.endsWith("?")) return false;
+        String last = t.substring(t.lastIndexOf('\n') + 1).trim().toLowerCase(java.util.Locale.ROOT);
+        if (last.endsWith("```")) return false; // ends with a code block: an answer, not an announcement
+        if (last.endsWith(":")) return true;
+        return last.length() < 160 && last.matches(
+                "^(now,? |next,? |first,? |then,? |ok(ay)?,? )?(let me|let's|i'll|i will|i'm going to|i am going to|i need to)\\b.*");
     }
 
     private static String friendly(IOException e) {
@@ -319,7 +436,7 @@ public final class Agent {
 
     // ------------------------------------------------------------------ prompts & tool schema
 
-    private String systemPrompt(Mode mode) {
+    private String systemPrompt(Mode mode, boolean trimmed) {
         String os = System.getProperty("os.name", "unknown");
         StringBuilder sb = new StringBuilder();
         sb.append("You are Local Coding Agent, a coding assistant running inside a JetBrains IDE on the user's machine (")
@@ -329,7 +446,8 @@ public final class Agent {
                 .append("Be concise. Put code in fenced markdown blocks.\n");
         if (mode == Mode.ASK) {
             sb.append("\nMODE: ASK (read-only). You can only read the project. You cannot change files or run commands. ")
-                    .append("If the user wants changes made, show the code and tell them to switch to Agent mode.");
+                    .append("If the user wants changes made, show the code and tell them to switch to Agent mode. ")
+                    .append("Earlier messages may have been in Agent mode; you cannot edit now.");
         } else {
             sb.append("\nMODE: AGENT. You can change the project, and the user approves every change.\n")
                     .append("- To change an existing file call edit_file with the SMALLEST unique old_string (a few whole lines including enough surrounding context to be unique) and the replacement new_string. Never resend a whole file. For several changes make several edit_file calls.\n")
@@ -337,7 +455,18 @@ public final class Agent {
                     .append("- Use create_file only for files that do not exist yet.\n")
                     .append("- Use run_command for builds, tests, installs and git. One command per call, no destructive commands unless clearly needed. If the project has a wrapper script (./mvnw, ./gradlew) in its root, prefer it over a globally installed mvn/gradle. The user must approve each command.\n")
                     .append("- If the user rejects a change, do not retry the same change; ask what they would prefer.\n")
+                    .append("- Never answer with code for the user to copy into a file. Make the change yourself: edit_file for existing files, create_file (with a sensible path in the project) for new ones.\n")
+                    .append("- Never end a reply by announcing a step (\"Let me check X:\"). Call the tool in the same reply.\n")
+                    .append("- Explore only what you need: list files once, read the few files that matter, then make the change.\n")
                     .append("- When you are done, summarise what you changed in a sentence or two.");
+            if (askTurnsSeen) {
+                sb.append("\n- Earlier messages in this chat were in Ask (read-only) mode. You are now in AGENT mode and DO have ")
+                        .append("edit_file, create_file and run_command. Ignore earlier statements that you cannot change files.");
+            }
+        }
+        if (trimmed) {
+            sb.append("\n\nThe oldest part of this conversation was left out to fit the context window. ")
+                    .append("If you need details from it, re-read the relevant files.");
         }
         return sb.toString();
     }
