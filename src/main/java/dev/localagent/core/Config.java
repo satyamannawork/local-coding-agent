@@ -12,11 +12,19 @@ public final class Config {
     /** "background" (servers only, default) | "always" | "never": run commands in the IDE Terminal tab. */
     public final String terminalMode;
 
+    /** Model that reads attached images when the chat model cannot ("" = pick an installed vision model). */
+    public final String visionModel;
+
     public Config(String ollamaUrl, String keepAlive, int numCtx, boolean disableThinking) {
         this(ollamaUrl, keepAlive, numCtx, disableThinking, "never");
     }
 
     public Config(String ollamaUrl, String keepAlive, int numCtx, boolean disableThinking, String terminalMode) {
+        this(ollamaUrl, keepAlive, numCtx, disableThinking, terminalMode, "");
+    }
+
+    public Config(String ollamaUrl, String keepAlive, int numCtx, boolean disableThinking, String terminalMode, String visionModel) {
+        this.visionModel = visionModel == null ? "" : visionModel.trim();
         this.terminalMode = terminalMode == null ? "never" : terminalMode;
         this.ollamaUrl = ollamaUrl;
         this.keepAlive = keepAlive;

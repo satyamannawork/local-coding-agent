@@ -62,6 +62,25 @@ public final class OllamaClient {
     }
 
     /**
+     * What a model can do according to Ollama ("completion", "tools", "vision", "thinking"...).
+     * Returns null when this Ollama version does not report capabilities.
+     */
+    public static java.util.Set<String> capabilities(String baseUrl, String model) throws IOException, InterruptedException {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(base(baseUrl) + "/api/show"))
+                .timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(Json.stringify(Json.obj("model", model)), StandardCharsets.UTF_8))
+                .build();
+        HttpResponse<String> resp = HTTP.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        if (resp.statusCode() != 200) throw new OllamaException(resp.statusCode(), "Ollama returned HTTP " + resp.statusCode() + " for " + model);
+        List<Object> caps = Json.asList(Json.asObj(Json.parse(resp.body())).get("capabilities"));
+        if (caps == null) return null;
+        java.util.Set<String> out = new java.util.HashSet<>();
+        for (Object c : caps) if (c instanceof String) out.add((String) c);
+        return out;
+    }
+
+    /**
      * Streams one chat completion. {@code streamHolder} lets another thread close the response
      * stream to cancel. Content tokens are pushed to {@code onToken} as they arrive.
      */

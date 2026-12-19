@@ -22,6 +22,8 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
         public String defaultMode = "ask";
         /** background = only servers/watchers go to the IDE Terminal; always; never */
         public String terminalMode = "background";
+        /** Reads attached images when the chat model cannot; "" = use any installed vision model. */
+        public String visionModel = "";
     }
 
     private State state = new State();
@@ -41,6 +43,6 @@ public final class AgentSettings implements PersistentStateComponent<AgentSettin
     }
 
     public Config toConfig() {
-        return new Config(state.ollamaUrl, state.keepAlive, state.numCtx, state.disableThinking, state.terminalMode);
+        return new Config(state.ollamaUrl, state.keepAlive, state.numCtx, state.disableThinking, state.terminalMode, state.visionModel);
     }
 }

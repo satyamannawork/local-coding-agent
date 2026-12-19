@@ -54,6 +54,10 @@ public final class ChatHistoryStore implements PersistentStateComponent<ChatHist
         List<Object> out = new ArrayList<>();
         for (Map<String, Object> m : history.subList(from, history.size())) {
             String c = Json.str(m, "content");
+            if (m.containsKey("images")) { // screenshots are not saved; their text and descriptions are
+                m = new LinkedHashMap<>(m);
+                m.remove("images");
+            }
             if ("tool".equals(m.get("role")) && c != null && c.length() > MAX_TOOL_CHARS) {
                 Map<String, Object> copy = new LinkedHashMap<>(m);
                 copy.put("content", c.substring(0, MAX_TOOL_CHARS) + "\n...(shortened when the chat was saved)");

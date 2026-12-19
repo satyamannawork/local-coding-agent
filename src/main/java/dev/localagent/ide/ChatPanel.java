@@ -27,14 +27,30 @@ import com.intellij.ui.jcef.JBCefBrowserBase;
 import com.intellij.ui.jcef.JBCefJSQuery;
 import com.intellij.util.ui.JBUI;
 import com.intellij.util.ui.UIUtil;
+import com.intellij.openapi.fileChooser.FileChooser;
+import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import dev.localagent.core.Agent;
+import dev.localagent.core.Attachment;
+import dev.localagent.core.Attachments;
 import dev.localagent.core.Json;
 import dev.localagent.core.OllamaClient;
 import dev.localagent.core.Proposal;
 
 import javax.swing.JComponent;
 import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.Image;
+import java.awt.datatransfer.DataFlavor;
 import java.awt.datatransfer.StringSelection;
+import java.awt.datatransfer.Transferable;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.nio.file.Files;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Base64;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -57,6 +73,9 @@ public final class ChatPanel implements Disposable, Agent.Events {
     private final Agent agent;
     private final Map<String, Proposal> proposals = new ConcurrentHashMap<>();
     private final ChatHistoryStore store;
+    /** Files attached in the composer but not sent yet, by chip id. */
+    private final Map<String, Attachments.Parsed> pendingAttachments = new ConcurrentHashMap<>();
+    private final AtomicInteger attachSeq = new AtomicInteger();
 
     private volatile String mode;
     private volatile boolean includeActive;
@@ -118,7 +137,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
         Runnable go = () -> {
             setModeInternal(promptMode);
             emit(Json.obj("type", "prompt", "text", text, "mode", promptMode));
-            ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, promptMode, currentModel(), withActiveFile));
+            ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, promptMode, currentModel(), withActiveFile, List.of()));
         };
         if (ready) go.run();
         else afterReady = go;
@@ -164,9 +183,31 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 if (model != null && !model.isEmpty()) AgentSettings.getInstance().getState().model = model;
                 setModeInternal(sendMode);
                 final String useModel = currentModel();
-                ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, sendMode, useModel, withActive));
+                List<Attachment> atts = takeAttachments(Json.asList(m.get("attachments")));
+                ApplicationManager.getApplication().executeOnPooledThread(() -> runTurn(text, sendMode, useModel, withActive, atts));
                 break;
             }
+            case "pickFiles":
+                pickFiles();
+                break;
+            case "addAttachment": { // pasted or dropped in the chat page
+                String name = Json.str(m, "name");
+                String data = Json.str(m, "data");
+                ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                    try {
+                        addAttachment(name == null || name.isBlank() ? pastedName("png") : name, Base64.getDecoder().decode(data == null ? "" : data));
+                    } catch (IllegalArgumentException e) {
+                        emit(Json.obj("type", "attachmentError", "message", "Could not read the pasted data."));
+                    }
+                });
+                break;
+            }
+            case "pasteFromIde":
+                pasteFromIdeClipboard();
+                break;
+            case "removeAttachment":
+                pendingAttachments.remove(Json.str(m, "id"));
+                break;
             case "stop":
                 agent.cancel();
                 break;
@@ -188,6 +229,7 @@ public final class ChatPanel implements Disposable, Agent.Events {
                 break;
             }
             case "newChat":
+                pendingAttachments.clear();
                 newChat();
                 break;
             case "setModel":
@@ -239,7 +281,19 @@ public final class ChatPanel implements Disposable, Agent.Events {
                     int end = text.indexOf("\n```\n\n");
                     if (end >= 0) text = text.substring(end + 6);
                 }
-                shown.add(Json.obj("role", "user", "text", text));
+                List<Object> names = new ArrayList<>();
+                int cut = text.indexOf(Agent.ATTACHMENTS_MARKER);
+                if (cut >= 0) {
+                    for (String line : text.substring(cut).split("\n")) {
+                        if (line.startsWith(Agent.ATTACHMENT_HEADER)) {
+                            String n = line.substring(Agent.ATTACHMENT_HEADER.length());
+                            int paren = n.indexOf(" (");
+                            names.add(paren > 0 ? n.substring(0, paren) : n);
+                        }
+                    }
+                    text = text.substring(0, cut);
+                }
+                shown.add(Json.obj("role", "user", "text", text, "attachments", names));
             } else if ("assistant".equals(role)) {
                 shown.add(Json.obj("role", "assistant", "text", text));
             }
@@ -247,13 +301,119 @@ public final class ChatPanel implements Disposable, Agent.Events {
         if (!shown.isEmpty()) emit(Json.obj("type", "restore", "messages", shown));
     }
 
-    private void runTurn(String text, String turnMode, String model, boolean withActive) {
+    private void runTurn(String text, String turnMode, String model, boolean withActive, List<Attachment> attachments) {
         String[] ctx = withActive ? activeFile() : null;
         agent.send(model,
                 "agent".equals(turnMode) ? Agent.Mode.AGENT : Agent.Mode.ASK,
                 text,
                 ctx == null ? null : ctx[0],
-                ctx == null ? null : ctx[1]);
+                ctx == null ? null : ctx[1],
+                attachments);
+    }
+
+    // ------------------------------------------------------------------ attachments
+
+    private List<Attachment> takeAttachments(List<Object> ids) {
+        List<Attachment> out = new ArrayList<>();
+        if (ids == null) return out;
+        for (Object id : ids) {
+            Attachments.Parsed p = pendingAttachments.remove(String.valueOf(id));
+            if (p != null) out.addAll(p.parts);
+        }
+        return out;
+    }
+
+    /** Reads a file into a pending attachment and shows its chip (or why it cannot be attached). Any thread. */
+    private void addAttachment(String name, byte[] bytes) {
+        try {
+            Attachments.Parsed p = Attachments.read(name, bytes);
+            String id = "att" + attachSeq.incrementAndGet();
+            pendingAttachments.put(id, p);
+            emit(Json.obj("type", "attachment", "id", id, "name", name, "summary", p.summary, "thumb", p.thumb));
+        } catch (java.io.IOException | RuntimeException e) {
+            emit(Json.obj("type", "attachmentError", "message", String.valueOf(e.getMessage())));
+        }
+    }
+
+    private void addAttachment(File f) {
+        try {
+            if (f.length() > Attachments.MAX_FILE_BYTES) {
+                emit(Json.obj("type", "attachmentError", "message", f.getName() + " is larger than "
+                        + (Attachments.MAX_FILE_BYTES / 1024 / 1024) + " MB."));
+                return;
+            }
+            addAttachment(f.getName(), Files.readAllBytes(f.toPath()));
+        } catch (java.io.IOException e) {
+            emit(Json.obj("type", "attachmentError", "message", "Could not read " + f.getName() + ": " + e.getMessage()));
+        }
+    }
+
+    private void pickFiles() {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            FileChooserDescriptor d = new FileChooserDescriptor(true, false, false, false, false, true)
+                    .withTitle("Attach Files")
+                    .withDescription("Screenshots and images, text or code files, .docx, .pptx or .pdf");
+            FileChooser.chooseFiles(d, project, null, files -> {
+                List<File> chosen = new ArrayList<>();
+                for (VirtualFile vf : files) if (!vf.isDirectory()) chosen.add(new File(vf.getPath()));
+                ApplicationManager.getApplication().executeOnPooledThread(() -> chosen.forEach(this::addAttachment));
+            });
+        });
+    }
+
+    /**
+     * Fallback for Ctrl+V when the page itself got no file from the clipboard: an image copied from a
+     * screenshot tool, or files copied in the file manager, as seen by the IDE.
+     */
+    private void pasteFromIdeClipboard() {
+        ApplicationManager.getApplication().invokeLater(() -> {
+            Transferable t = CopyPasteManager.getInstance().getContents();
+            ApplicationManager.getApplication().executeOnPooledThread(() -> {
+                try {
+                    if (t != null && t.isDataFlavorSupported(DataFlavor.javaFileListFlavor)) {
+                        @SuppressWarnings("unchecked")
+                        List<File> files = (List<File>) t.getTransferData(DataFlavor.javaFileListFlavor);
+                        int added = 0;
+                        for (File f : files) {
+                            if (f.isFile()) {
+                                addAttachment(f);
+                                added++;
+                            }
+                        }
+                        if (added == 0) emit(Json.obj("type", "attachmentError", "message", "Only files can be attached, not folders."));
+                        return;
+                    }
+                    if (t != null && t.isDataFlavorSupported(DataFlavor.imageFlavor)) {
+                        Image img = (Image) t.getTransferData(DataFlavor.imageFlavor);
+                        addAttachment(pastedName("png"), png(img));
+                        return;
+                    }
+                } catch (Exception e) {
+                    emit(Json.obj("type", "attachmentError", "message", "Could not paste: " + e.getMessage()));
+                    return;
+                }
+                emit(Json.obj("type", "attachmentError", "message", "The clipboard has no image or file to attach."));
+            });
+        });
+    }
+
+    private static String pastedName(String ext) {
+        return "pasted-" + LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss")) + "." + ext;
+    }
+
+    private static byte[] png(Image img) throws java.io.IOException {
+        BufferedImage bi;
+        if (img instanceof BufferedImage) {
+            bi = (BufferedImage) img;
+        } else {
+            bi = new BufferedImage(Math.max(1, img.getWidth(null)), Math.max(1, img.getHeight(null)), BufferedImage.TYPE_INT_ARGB);
+            Graphics2D g = bi.createGraphics();
+            g.drawImage(img, 0, 0, null);
+            g.dispose();
+        }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(bi, "png", bos);
+        return bos.toByteArray();
     }
 
     /** {relativePath, content} of the file in the focused editor, or null. */

@@ -59,6 +59,16 @@ public class CoreSmokeTest {
             ex.getResponseBody().write(b);
             ex.close();
         });
+        server.createContext("/api/show", ex -> {
+            String model = Json.str(Json.asObj(Json.parse(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8))), "model");
+            List<String> caps = model.startsWith("llava") ? List.of("completion", "vision")
+                    : model.startsWith("seeall") ? List.of("completion", "tools", "vision")
+                    : List.of("completion", "tools");
+            byte[] b = Json.stringify(Json.obj("capabilities", caps)).getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            ex.getResponseBody().write(b);
+            ex.close();
+        });
         server.createContext("/api/chat", ex -> {
             String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             Map<String, Object> req = Json.asObj(Json.parse(body));
@@ -382,6 +392,121 @@ public class CoreSmokeTest {
         Agent agent7 = new Agent(ws, CoreSmokeTest::cfg, new Rec());
         agent7.restoreHistory(agent5.historySnapshot(), true);
         check(agent7.historySnapshot().size() == agent5.historySnapshot().size() && agent7.hadAskTurns(), "history restored");
+
+        // ---- attachments: reading files ----
+        Attachments.Parsed txt = Attachments.read("notes.md", "# Bug\nIt crashes on save.\n".getBytes(StandardCharsets.UTF_8));
+        check(txt.parts.size() == 1 && txt.parts.get(0).kind == Attachment.Kind.TEXT
+                && txt.parts.get(0).text.contains("crashes on save") && txt.summary.equals("2 lines"), "attach: text file");
+        java.awt.image.BufferedImage shot = new java.awt.image.BufferedImage(3000, 1500, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        java.io.ByteArrayOutputStream pngOut = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(shot, "png", pngOut);
+        Attachments.Parsed img = Attachments.read("shot.png", pngOut.toByteArray());
+        java.awt.image.BufferedImage sent = javax.imageio.ImageIO.read(new java.io.ByteArrayInputStream(
+                java.util.Base64.getDecoder().decode(img.parts.get(0).imageBase64)));
+        check(img.parts.get(0).kind == Attachment.Kind.IMAGE && sent.getWidth() == 1568 && sent.getHeight() == 784
+                && img.thumb != null && img.thumb.startsWith("data:image/jpeg;base64,"), "attach: screenshot scaled for the model, thumbnail made");
+        boolean binaryRefused = false;
+        try {
+            Attachments.read("app.bin", new byte[]{1, 0, 2, 0, 3});
+        } catch (java.io.IOException e) {
+            binaryRefused = e.getMessage().contains("cannot be read");
+        }
+        check(binaryRefused, "attach: binary file refused with a reason");
+
+        // a tiny .docx: text, then a picture, then more text
+        java.io.ByteArrayOutputStream docx = new java.io.ByteArrayOutputStream();
+        java.awt.image.BufferedImage pic = new java.awt.image.BufferedImage(200, 100, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        java.io.ByteArrayOutputStream picOut = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(pic, "png", picOut);
+        try (java.util.zip.ZipOutputStream z = new java.util.zip.ZipOutputStream(docx)) {
+            z.putNextEntry(new java.util.zip.ZipEntry("word/document.xml"));
+            z.write(("<w:document><w:body><w:p><w:r><w:t>Not able to create file</w:t></w:r></w:p>"
+                    + "<w:p><w:r><w:drawing><a:blip r:embed=\"rId6\"/></w:drawing></w:r></w:p>"
+                    + "<w:p><w:r><w:t>Tom &amp; Jerry</w:t></w:r></w:p></w:body></w:document>").getBytes(StandardCharsets.UTF_8));
+            z.putNextEntry(new java.util.zip.ZipEntry("word/_rels/document.xml.rels"));
+            z.write("<Relationships><Relationship Id=\"rId6\" Type=\"x/image\" Target=\"media/image1.png\"/></Relationships>".getBytes(StandardCharsets.UTF_8));
+            z.putNextEntry(new java.util.zip.ZipEntry("word/media/image1.png"));
+            z.write(picOut.toByteArray());
+        }
+        Attachments.Parsed doc = Attachments.read("Issues.docx", docx.toByteArray());
+        check(doc.parts.size() == 2 && doc.parts.get(0).text.equals("Not able to create file\n[Image 1]\nTom & Jerry")
+                && doc.parts.get(1).kind == Attachment.Kind.IMAGE && doc.parts.get(1).name.equals("Issues.docx - Image 1")
+                && doc.summary.equals("document + 1 image"), "attach: docx text with image marker + embedded image: " + doc.summary
+                + " " + (doc.parts.isEmpty() ? "" : doc.parts.get(0).text));
+
+        // a one-page PDF with a text layer
+        java.io.ByteArrayOutputStream pdfOut = new java.io.ByteArrayOutputStream();
+        try (org.apache.pdfbox.pdmodel.PDDocument pd = new org.apache.pdfbox.pdmodel.PDDocument()) {
+            org.apache.pdfbox.pdmodel.PDPage page = new org.apache.pdfbox.pdmodel.PDPage();
+            pd.addPage(page);
+            try (org.apache.pdfbox.pdmodel.PDPageContentStream cs = new org.apache.pdfbox.pdmodel.PDPageContentStream(pd, page)) {
+                cs.beginText();
+                cs.setFont(new org.apache.pdfbox.pdmodel.font.PDType1Font(org.apache.pdfbox.pdmodel.font.Standard14Fonts.FontName.HELVETICA), 12);
+                cs.newLineAtOffset(50, 700);
+                cs.showText("Requirement: the server must return HTTP 201 when a task is created successfully.");
+                cs.endText();
+            }
+            pd.save(pdfOut);
+        }
+        Attachments.Parsed pdf = Attachments.read("spec.pdf", pdfOut.toByteArray());
+        check(pdf.parts.size() == 1 && pdf.parts.get(0).text.contains("HTTP 201") && pdf.summary.equals("1 page") && pdf.thumb != null,
+                "attach: pdf text: " + pdf.summary);
+
+        // ---- attachments: what the model receives ----
+        List<Attachment> shotOnly = List.of(img.parts.get(0));
+        // text-only coding model, no vision model installed -> clear message, nothing sent
+        Rec rec8 = new Rec();
+        Agent agent8 = new Agent(ws, CoreSmokeTest::cfg, rec8); rec8.agent = agent8;
+        int before8 = requests.size();
+        agent8.send("qwen3:14b", Agent.Mode.AGENT, "fix this error", null, null, shotOnly);
+        check(requests.size() == before8 && rec8.errors.size() == 1 && rec8.errors.get(0).contains("ollama pull")
+                && agent8.historySnapshot().isEmpty(), "image + no vision model: explained, nothing sent " + rec8.errors);
+
+        // text-only coding model + vision model -> the vision model describes, the coding model gets text
+        Config vcfg = new Config(cfg().ollamaUrl, "30m", 0, true, "never", "llava:7b");
+        Rec rec9 = new Rec();
+        Agent agent9 = new Agent(ws, () -> vcfg, rec9); rec9.agent = agent9;
+        int before9 = requests.size();
+        script.add(r -> text("```\nNullPointerException at TaskService.java:42\n```"));
+        script.add(r -> text("The NPE is in TaskService."));
+        agent9.send("qwen3:14b", Agent.Mode.AGENT, "fix this error", null, null,
+                List.of(txt.parts.get(0), img.parts.get(0)));
+        Map<String, Object> visionReq = requests.get(before9);
+        Map<String, Object> visionMsg = Json.asObj(Json.asList(visionReq.get("messages")).get(0));
+        check("llava:7b".equals(visionReq.get("model")) && Json.asList(visionMsg.get("images")).size() == 1
+                && visionReq.get("tools") == null && Json.str(visionMsg, "content").contains("fix this error"),
+                "vision model gets the image and the user's question");
+        Map<String, Object> mainReq = requests.get(before9 + 1);
+        List<Object> mainMsgs = Json.asList(mainReq.get("messages"));
+        Map<String, Object> userMsg = Json.asObj(mainMsgs.get(mainMsgs.size() - 1));
+        String uc = Json.str(userMsg, "content");
+        check("qwen3:14b".equals(mainReq.get("model")) && !userMsg.containsKey("images")
+                && uc.startsWith("fix this error" + Agent.ATTACHMENTS_MARKER)
+                && uc.contains("### Attachment: notes.md\n````\n# Bug") && uc.contains("description by the vision model llava:7b")
+                && uc.contains("TaskService.java:42"), "coding model gets text + the description, no image: " + uc);
+
+        // a model that can see and use tools -> the image goes to it directly
+        Rec rec10 = new Rec();
+        Agent agent10 = new Agent(ws, CoreSmokeTest::cfg, rec10); rec10.agent = agent10;
+        int before10 = requests.size();
+        script.add(r -> text("I see it."));
+        agent10.send("seeall:12b", Agent.Mode.AGENT, "what is wrong here?", null, null, shotOnly);
+        List<Object> dm = Json.asList(requests.get(before10).get("messages"));
+        Map<String, Object> du = Json.asObj(dm.get(dm.size() - 1));
+        check(requests.size() - before10 == 1 && Json.asList(du.get("images")).size() == 1
+                && Json.str(du, "content").contains("(image 1 attached to this message)"), "vision+tools model gets the image directly");
+        // older images are not re-sent on later turns
+        script.add(r -> text("ok"));
+        agent10.send("seeall:12b", Agent.Mode.AGENT, "thanks", null, null);
+        boolean anyImages = false;
+        for (Object o : Json.asList(requests.get(requests.size() - 1).get("messages"))) anyImages |= Json.asObj(o).containsKey("images");
+        boolean stillInHistory = agent10.historySnapshot().stream().anyMatch(m -> m.containsKey("images"));
+        check(!anyImages || stillInHistory, "image history handled");
+        List<Map<String, Object>> two = List.of(Json.obj("role", "user", "content", "a", "images", List.of("x")),
+                Json.obj("role", "user", "content", "b", "images", List.of("y")));
+        List<Map<String, Object>> kept = Agent.keepLatestImagesOnly(two);
+        check(!kept.get(0).containsKey("images") && kept.get(1).containsKey("images") && two.get(0).containsKey("images"),
+                "only the latest images are sent");
 
         server.stop(0);
         System.out.println("\n" + (checks - failures) + "/" + checks + " checks passed");

@@ -53,6 +53,18 @@ public final class Agent {
     static final int KEEP_RECENT_MESSAGES = 8;
     /** Assumed context (tokens) when num_ctx is 0 and Ollama picks its own, usually small, default. */
     static final int OLLAMA_DEFAULT_CTX = 4096;
+    /** Separates what the user typed from the attached files in a user message (also used to show it again). */
+    public static final String ATTACHMENTS_MARKER = "\n\n[Attachments]\n";
+    public static final String ATTACHMENT_HEADER = "### Attachment: ";
+    /** All text attachments of one message together; keeps a big log or document from flooding the context. */
+    static final int MAX_ATTACHMENT_CHARS_TOTAL = 30_000;
+    static final String DESCRIBE_PROMPT = "You are the eyes of a coding assistant that cannot see images. Describe this image so it can act "
+            + "on it without seeing it.\n"
+            + "1. Transcribe ALL visible text exactly: error messages, stack traces, code, logs, file names, paths, UI labels, "
+            + "terminal output. Put code, logs and terminal output in fenced code blocks.\n"
+            + "2. Then describe briefly what the image shows (which app or screen, layout) and anything that looks wrong: "
+            + "highlighted errors, red underlines, warnings, failed states.\n"
+            + "Do not guess text you cannot read; say it is unreadable.";
     static final String NUDGE = "(Continue: you described your next step but did not call a tool. "
             + "Call the tool now instead of describing it. If you are finished, give your final summary.)";
     static final int MAX_CONTEXT_CHARS = 20000;
@@ -84,6 +96,7 @@ public final class Agent {
     private final Map<String, CompletableFuture<Boolean>> pending = new ConcurrentHashMap<>();
     private final Map<String, UndoEntry> undoLog = new ConcurrentHashMap<>();
     private final Set<String> thinkUnsupported = new HashSet<>();
+    private final Map<String, Set<String>> capabilityCache = new ConcurrentHashMap<>();
     private final AtomicInteger seq = new AtomicInteger();
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicReference<InputStream> stream = new AtomicReference<>();
@@ -117,6 +130,11 @@ public final class Agent {
 
     /** Runs one user turn (possibly many model/tool hops). Blocking; call from a background thread. */
     public void send(String model, Mode mode, String userText, String ctxPath, String ctxContent) {
+        send(model, mode, userText, ctxPath, ctxContent, List.of());
+    }
+
+    /** Same, with files the user attached or pasted (screenshots, documents, text). */
+    public void send(String model, Mode mode, String userText, String ctxPath, String ctxContent, List<Attachment> attachments) {
         if (!running.compareAndSet(false, true)) {
             ev.error("Already working on a previous message. Press Stop first.");
             return;
@@ -134,8 +152,28 @@ public final class Agent {
                 content.append("Active file: ").append(ctxPath).append("\n```\n").append(c).append("\n```\n\n");
             }
             content.append(userText);
+            Map<String, Object> userMsg = Json.obj("role", "user", "content", "");
+            if (attachments != null && !attachments.isEmpty()) {
+                List<Object> images = new ArrayList<>();
+                String attached;
+                try {
+                    attached = prepareAttachments(model, userText, attachments, images);
+                } catch (IOException e) {
+                    if (cancelled) ev.status("Stopped.");
+                    else ev.error(friendly(e));
+                    return;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    ev.status("Stopped.");
+                    return;
+                }
+                if (attached == null) return; // reason already reported
+                content.append(attached);
+                if (!images.isEmpty()) userMsg.put("images", images);
+            }
+            userMsg.put("content", content.toString());
             synchronized (history) {
-                history.add(Json.obj("role", "user", "content", content.toString()));
+                history.add(userMsg);
             }
             runLoop(model, mode);
         } catch (RuntimeException e) {
@@ -241,6 +279,108 @@ public final class Agent {
         }
     }
 
+    // ------------------------------------------------------------------ attachments
+
+    /**
+     * Turns attachments into text for the user message. Images go to the chat model directly when it can see
+     * (and still use tools); otherwise a vision model describes each one and the description is sent instead,
+     * so a text-only coding model like qwen3-coder can still work from a screenshot.
+     * Returns null (after reporting why) when images cannot be handled.
+     */
+    private String prepareAttachments(String model, String userText, List<Attachment> atts, List<Object> imagesOut)
+            throws IOException, InterruptedException {
+        Config cfg = config.get();
+        boolean hasImages = atts.stream().anyMatch(a -> a.kind == Attachment.Kind.IMAGE);
+        boolean direct = false;
+        String describer = null;
+        if (hasImages) {
+            Set<String> caps = capabilities(cfg, model);
+            direct = hasVision(caps, model) && (caps == null || caps.contains("tools"));
+            if (!direct) {
+                describer = pickVisionModel(cfg);
+                if (describer == null) {
+                    ev.error(model + " cannot read images and no vision model is installed. Install one with "
+                            + "`ollama pull qwen2.5vl:7b` (or gemma3), then send again. It is only used to read images: "
+                            + "your coding model keeps doing the work. You can pick it in Settings > Tools > Local Coding Agent. "
+                            + "Text, document and PDF attachments work without it.");
+                    return null;
+                }
+            }
+        }
+        StringBuilder sb = new StringBuilder(ATTACHMENTS_MARKER);
+        int budget = MAX_ATTACHMENT_CHARS_TOTAL;
+        for (Attachment a : atts) {
+            if (cancelled) return null;
+            if (a.kind == Attachment.Kind.TEXT) {
+                String t = a.text == null ? "" : a.text;
+                if (t.length() > budget) {
+                    t = t.substring(0, Math.max(0, budget)) + "\n...(truncated to fit the context window)";
+                }
+                budget = Math.max(0, budget - t.length());
+                sb.append(ATTACHMENT_HEADER).append(a.name).append("\n````\n").append(t).append("\n````\n\n");
+            } else if (direct) {
+                imagesOut.add(a.imageBase64);
+                sb.append(ATTACHMENT_HEADER).append(a.name).append(" (image ").append(imagesOut.size())
+                        .append(" attached to this message)\n\n");
+            } else {
+                ev.status("Reading " + a.name + " with " + describer);
+                String d = describeImage(cfg, describer, a, userText);
+                sb.append(ATTACHMENT_HEADER).append(a.name).append(" (image; you cannot see it, this is a description by the vision model ")
+                        .append(describer).append(")\n").append(d).append("\n\n");
+            }
+        }
+        return sb.toString().replaceAll("\\s+$", "");
+    }
+
+    private Set<String> capabilities(Config cfg, String model) {
+        Set<String> c = capabilityCache.get(model);
+        if (c != null) return c;
+        try {
+            c = OllamaClient.capabilities(cfg.ollamaUrl, model);
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+        if (c != null) capabilityCache.put(model, c);
+        return c;
+    }
+
+    /** Used only when Ollama is too old to report capabilities. */
+    static boolean nameLooksVision(String model) {
+        return model.toLowerCase(java.util.Locale.ROOT)
+                .matches(".*(llava|vision|vl\\b|vl:|-vl|gemma3|minicpm-v|moondream|llama4|mistral-small3).*");
+    }
+
+    private static boolean hasVision(Set<String> caps, String model) {
+        return caps != null ? caps.contains("vision") : nameLooksVision(model);
+    }
+
+    /** The vision model from Settings, or the first installed model that can see; null if there is none. */
+    private String pickVisionModel(Config cfg) throws IOException, InterruptedException {
+        if (!cfg.visionModel.isEmpty()) return cfg.visionModel;
+        for (String m : OllamaClient.listModels(cfg.ollamaUrl)) {
+            if (hasVision(capabilities(cfg, m), m)) return m;
+        }
+        return null;
+    }
+
+    private String describeImage(Config cfg, String visionModel, Attachment a, String userText)
+            throws IOException, InterruptedException {
+        String prompt = DESCRIBE_PROMPT + (userText == null || userText.isBlank() ? ""
+                : "\n\nThe user's message about it, for focus: " + userText);
+        Map<String, Object> body = Json.obj(
+                "model", visionModel,
+                "stream", Boolean.TRUE,
+                "messages", List.of(Json.obj("role", "user", "content", prompt, "images", List.of(a.imageBase64))));
+        if (cfg.keepAlive != null && !cfg.keepAlive.isBlank()) body.put("keep_alive", cfg.keepAlive.trim());
+        if (cfg.numCtx > 0) body.put("options", Json.obj("num_ctx", cfg.numCtx));
+        OllamaClient.ChatResult r = OllamaClient.chat(cfg.ollamaUrl, body, t -> { }, stream);
+        String d = r.content.replaceAll("(?s)<think>.*?</think>", "").trim();
+        return d.isEmpty() ? "(the vision model returned no description)" : d;
+    }
+
     // ------------------------------------------------------------------ loop
 
     private void runLoop(String model, Mode mode) {
@@ -250,6 +390,8 @@ public final class Agent {
                 ev.status("Stopped.");
                 return;
             }
+            // keeps the "working" indicator honest while Ollama processes the prompt (can take a while on long chats)
+            ev.status(hop == 0 ? "Thinking..." : "Thinking about the next step...");
             OllamaClient.ChatResult r;
             try {
                 r = chatOnce(model, mode);
@@ -327,6 +469,7 @@ public final class Agent {
         List<Map<String, Object>> snapshot = historySnapshot();
         List<Map<String, Object>> fitted = fitHistory(snapshot, ctxTokens, fixedChars);
         boolean trimmed = fitted.size() < snapshot.size();
+        fitted = keepLatestImagesOnly(fitted);
         List<Object> messages = new ArrayList<>();
         messages.add(Json.obj("role", "system", "content", trimmed ? systemPrompt(mode, true) : sys));
         messages.addAll(fitted);
@@ -395,6 +538,22 @@ public final class Agent {
             start = next;
         }
         return start == 0 ? out : new ArrayList<>(out.subList(start, out.size()));
+    }
+
+    /** Images are large: only the most recent message that has them keeps them; older ones keep their text. */
+    static List<Map<String, Object>> keepLatestImagesOnly(List<Map<String, Object>> msgs) {
+        int last = -1;
+        for (int i = 0; i < msgs.size(); i++) if (msgs.get(i).containsKey("images")) last = i;
+        List<Map<String, Object>> out = new ArrayList<>(msgs.size());
+        for (int i = 0; i < msgs.size(); i++) {
+            Map<String, Object> m = msgs.get(i);
+            if (i != last && m.containsKey("images")) {
+                m = new LinkedHashMap<>(m);
+                m.remove("images");
+            }
+            out.add(m);
+        }
+        return out;
     }
 
     /** True when a reply without tool calls ends by announcing a next step ("Let me check X:", "I'll read Y."). */

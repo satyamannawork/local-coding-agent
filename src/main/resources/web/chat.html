@@ -78,7 +78,26 @@
   .composer { background: var(--editor); border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; }
   .composer:focus-within { border-color: var(--accent); }
   textarea { width: 100%; resize: none; border: 0; outline: 0; background: transparent; min-height: 40px; max-height: 160px; }
-  .bar { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 4px; }
+
+  /* activity bar: always visible while the agent works */
+  #activity { display: none; position: relative; overflow: hidden; align-items: center; gap: 8px; margin-bottom: 8px; padding: 6px 10px;
+              border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border)); border-radius: 8px;
+              background: color-mix(in srgb, var(--accent) 10%, var(--editor)); }
+  #activity.show { display: flex; }
+  #activity.waiting { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--editor)); }
+  #activity .spin { flex: none; width: 14px; height: 14px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--accent) 30%, transparent);
+                    border-top-color: var(--accent); animation: spin .8s linear infinite; }
+  #activity.waiting .spin { border-color: var(--warn); border-top-color: transparent; animation-duration: 2.4s; }
+  #activity .what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  #activity .dots::after { content: ""; animation: dots 1.4s steps(4, end) infinite; }
+  #activity .time { flex: none; font-variant-numeric: tabular-nums; }
+  #activity button { flex: none; border: 1px solid var(--bad); color: var(--bad); background: transparent; border-radius: 6px; padding: 1px 10px; cursor: pointer; }
+  #activity::after { content: ""; position: absolute; left: -40%; bottom: 0; height: 2px; width: 40%; background: var(--accent); animation: slide 1.6s ease-in-out infinite; }
+  #activity.waiting::after { display: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes slide { to { left: 100%; } }
+  @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
   .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
   .seg button { border: 0; background: transparent; padding: 2px 10px; cursor: pointer; }
   .seg button.on { background: var(--accent); color: #fff; font-weight: 600; }
@@ -87,6 +106,25 @@
   #sendBtn { border-radius: 7px; padding: 3px 14px; border: 0; background: var(--accent); color: #fff; font-weight: 600; cursor: pointer; }
   #sendBtn.stop { background: var(--bad); }
   .hint { font-size: .85em; margin-top: 4px; }
+
+  /* attachments */
+  .composer.drag { border-color: var(--accent); border-style: dashed; background: color-mix(in srgb, var(--accent) 8%, var(--editor)); }
+  .atts { display: flex; flex-wrap: wrap; gap: 6px; }
+  .atts:empty { display: none; }
+  .composer .atts { margin-bottom: 6px; }
+  .att { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; border: 1px solid var(--border); background: var(--bg); border-radius: 7px; padding: 3px 6px; font-size: .88em; }
+  .att img { height: 28px; max-width: 56px; object-fit: cover; border-radius: 4px; display: block; }
+  .att .ico { font-size: 1.1em; line-height: 1; }
+  .att .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 200px; }
+  .att .x { border: 0; background: none; cursor: pointer; padding: 0 2px; opacity: .6; }
+  .att .x:hover { opacity: 1; color: var(--bad); }
+  .att.reading { opacity: .6; font-style: italic; }
+  .msg.user .atts { align-self: flex-end; justify-content: flex-end; margin-top: 4px; max-width: 92%; }
+  .msg.user .att img { height: 56px; max-width: 140px; }
+  .att-err { font-size: .85em; color: var(--bad); margin-top: 4px; }
+  .att-err:empty { display: none; }
+  #attachBtn { border: 1px solid var(--border); background: transparent; border-radius: 7px; padding: 1px 8px; cursor: pointer; }
+  #attachBtn:hover { border-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -100,17 +138,25 @@
 <div id="chat"></div>
 
 <footer>
-  <div class="composer">
+  <div id="activity" role="status" aria-live="polite">
+    <span class="spin"></span><span class="what"><span id="actText">Working</span><span class="dots" id="actDots"></span></span>
+    <span class="time muted" id="actTime">0s</span>
+    <button id="actStop" title="Stop the agent">Stop</button>
+  </div>
+  <div class="composer" id="composer">
+    <div class="atts" id="atts"></div>
     <textarea id="input" rows="2" placeholder="Ask about your project, or tell the agent what to build..."></textarea>
     <div class="bar">
       <div class="seg" id="modeSeg" title="Ask: read-only. Agent: edits files and runs commands (each needs your approval)">
         <button data-mode="ask" id="modeAsk">Ask</button><button data-mode="agent" id="modeAgent">Agent</button>
       </div>
+      <button id="attachBtn" title="Attach files: screenshots, images, text or code, .docx, .pptx, .pdf. You can also paste (Ctrl+V) or drop them here.">&#x1F4CE;</button>
       <label class="chk muted"><input type="checkbox" id="inclActive"> Active file</label>
       <span class="spacer"></span>
       <button id="sendBtn">Send</button>
     </div>
   </div>
+  <div class="att-err" id="attErr"></div>
   <div class="hint muted" id="hint"></div>
 </footer>
 
@@ -122,6 +168,9 @@
   var chat = $('chat'), input = $('input'), sendBtn = $('sendBtn'), modelSel = $('model');
   var mode = 'ask', busy = false, current = null, currentRaw = '', renderQueued = false, statusEl = null;
   var cards = {};
+  var actTimer = null, actStart = 0;
+  var pending = []; // attachments waiting to be sent: {id, name, summary, thumb}
+  var readingCount = 0, attErrTimer = null;
 
   // ---------------------------------------------------------------- theme
   window.setTheme = function (t) {
@@ -179,9 +228,61 @@
   // ---------------------------------------------------------------- messages
   function clearEmpty() { var e = chat.querySelector('.empty'); if (e) e.remove(); }
 
-  function addUser(text) {
+  function attChip(a, removable) {
+    var c = el('span', 'att' + (a.reading ? ' reading' : ''));
+    c.title = a.name + (a.summary ? ' (' + a.summary + ')' : '');
+    if (a.thumb) { var im = document.createElement('img'); im.src = a.thumb; im.alt = ''; c.appendChild(im); }
+    else { c.appendChild(el('span', 'ico', /\.(png|jpe?g|gif|bmp|webp)$/i.test(a.name) || /^pasted-/.test(a.name) ? '\uD83D\uDDBC' : '\uD83D\uDCC4')); }
+    c.appendChild(el('span', 'nm', a.name));
+    if (a.summary) c.appendChild(el('span', 'muted', a.summary));
+    if (removable) {
+      var x = el('button', 'x', '\u00d7'); x.title = 'Remove';
+      x.addEventListener('click', function () {
+        send({ type: 'removeAttachment', id: a.id });
+        pending = pending.filter(function (p) { return p.id !== a.id; });
+        renderPending();
+      });
+      c.appendChild(x);
+    }
+    return c;
+  }
+
+  function renderPending() {
+    var box = $('atts'); box.innerHTML = '';
+    pending.forEach(function (a) { box.appendChild(attChip(a, true)); });
+    for (var i = 0; i < readingCount; i++) box.appendChild(attChip({ name: 'Reading file...', reading: true }, false));
+  }
+
+  function attError(msg) {
+    $('attErr').textContent = msg;
+    clearTimeout(attErrTimer);
+    attErrTimer = setTimeout(function () { $('attErr').textContent = ''; }, 9000);
+  }
+
+  function addUser(text, atts) {
     clearEmpty();
-    var m = el('div', 'msg user'); m.appendChild(el('div', 'bubble', text)); chat.appendChild(m); scrollDown();
+    var m = el('div', 'msg user');
+    if (text) m.appendChild(el('div', 'bubble', text));
+    if (atts && atts.length) {
+      var row = el('div', 'atts');
+      atts.forEach(function (a) { row.appendChild(attChip(a, false)); });
+      m.appendChild(row);
+    }
+    chat.appendChild(m); scrollDown();
+  }
+
+  /** Pasted or dropped file -> base64 -> the IDE reads it (images, text, docx, pdf...). */
+  function attachFile(file) {
+    if (file.size > 25 * 1024 * 1024) { attError(file.name + ' is larger than 25 MB.'); return; }
+    readingCount++; renderPending();
+    var r = new FileReader();
+    r.onload = function () {
+      var url = String(r.result), comma = url.indexOf(',');
+      var name = file.name && file.name !== 'image.png' ? file.name : '';
+      send({ type: 'addAttachment', name: name, data: comma >= 0 ? url.substring(comma + 1) : '' });
+    };
+    r.onerror = function () { readingCount = Math.max(0, readingCount - 1); renderPending(); attError('Could not read ' + (file.name || 'the pasted file') + '.'); };
+    r.readAsDataURL(file);
   }
 
   function startAssistant() {
@@ -210,6 +311,35 @@
     sendBtn.textContent = b ? 'Stop' : 'Send';
     sendBtn.className = b ? 'stop' : '';
     if (!b) setStatus(null);
+    var act = $('activity');
+    clearInterval(actTimer);
+    if (b) {
+      actStart = Date.now(); $('actTime').textContent = '0s';
+      $('actText').textContent = 'Thinking'; $('actDots').style.display = ''; act.classList.remove('waiting'); lastActivity = '';
+      actTimer = setInterval(function () {
+        var s = Math.floor((Date.now() - actStart) / 1000);
+        $('actTime').textContent = s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+      }, 1000);
+      act.classList.add('show');
+    } else {
+      act.classList.remove('show', 'waiting');
+    }
+  }
+
+  /** What the agent is doing now, shown in the activity bar. waiting = it needs the user (approval). */
+  var lastActivity = '';
+  function setActivity(text, waiting) {
+    if (!busy) return;
+    if (text !== 'Writing the answer') lastActivity = '';
+    $('actText').textContent = text.replace(/\.+$/, '');
+    $('actDots').style.display = waiting ? 'none' : '';
+    $('activity').classList.toggle('waiting', !!waiting);
+  }
+
+  /** After an approval is answered, go back to "working" unless another approval is still open. */
+  function activityAfterApproval() {
+    var open = Object.keys(cards).some(function (id) { return cards[id].foot.querySelector('.primary'); });
+    if (!open) setActivity('Working');
   }
 
   // ---------------------------------------------------------------- proposal cards
@@ -274,7 +404,7 @@
     var oldOut = c.card.querySelector('.out'); if (oldOut && state === 'pending') oldOut.remove();
 
     if (state === 'pending') {
-      foot.appendChild(btn(p.kind === 'command' ? 'Run' : 'Approve', 'primary', function () { send({ type: 'approve', id: id }); foot.innerHTML = '<span class="muted">Working...</span>'; }));
+      foot.appendChild(btn(p.kind === 'command' ? 'Run' : 'Approve', 'primary', function () { send({ type: 'approve', id: id }); foot.innerHTML = '<span class="muted">Working...</span>'; activityAfterApproval(); }));
       foot.appendChild(btn('Reject', 'danger', function () { send({ type: 'reject', id: id }); }));
       foot.appendChild(el('span', 'spacer'));
       if (p.kind === 'edit') foot.appendChild(btn('View full diff', '', function () { send({ type: 'openDiff', id: id }); }));
@@ -316,14 +446,21 @@
         setMode(e.mode); addUser(e.text); setBusy(true); startAssistant(); setStatus('Thinking...'); break;
       case 'token':
         if (!current) startAssistant();
-        setStatus(null);
+        setStatus(null); if (lastActivity !== 'w') { lastActivity = 'w'; setActivity('Writing the answer'); }
         currentRaw += e.text;
         if (!renderQueued) { renderQueued = true; requestAnimationFrame(renderCurrent); }
         break;
-      case 'newSegment': renderCurrent(); current = null; break;
-      case 'status': setStatus(e.text); break;
-      case 'proposal': addProposal(e.proposal); break;
-      case 'proposalState': renderFoot(e.id, e.state, e.detail || ''); break;
+      case 'newSegment': renderCurrent(); current = null; setActivity('Working'); break;
+      case 'status': setStatus(e.text); setActivity(e.text); break;
+      case 'proposal':
+        addProposal(e.proposal);
+        setActivity(e.proposal.kind === 'command' ? 'Waiting for you to approve the command' : 'Waiting for you to approve the change to ' + e.proposal.path, true);
+        break;
+      case 'proposalState':
+        renderFoot(e.id, e.state, e.detail || '');
+        if (e.state === 'running') setActivity('Running: ' + ((cards[e.id] && cards[e.id].p.command) || 'command'));
+        else if (e.state !== 'background') activityAfterApproval();
+        break;
       case 'proposalOutput': setOut(e.id, e.text); break;
       case 'error':
         renderCurrent(); current = null; setStatus(null);
@@ -334,18 +471,27 @@
           if (cards[id].foot.querySelector('.primary')) renderFoot(id, 'rejected', '');
         });
         break;
+      case 'attachment':
+        readingCount = Math.max(0, readingCount - 1);
+        pending.push({ id: e.id, name: e.name, summary: e.summary, thumb: e.thumb });
+        renderPending(); input.focus();
+        break;
+      case 'attachmentError':
+        readingCount = Math.max(0, readingCount - 1);
+        renderPending(); attError(e.message);
+        break;
       case 'restore': // conversation saved from an earlier session
         if (chat.querySelector('.msg')) break; // already showing a live chat
         clearEmpty();
         e.messages.forEach(function (m) {
-          if (m.role === 'user') { addUser(m.text); return; }
+          if (m.role === 'user') { addUser(m.text, (m.attachments || []).map(function (n) { return { name: n }; })); return; }
           var am = el('div', 'msg assistant'), b = el('div', 'bubble');
           b.innerHTML = markdown(m.text); am.appendChild(b); chat.appendChild(am);
         });
         chat.appendChild(el('div', 'status done muted', 'Previous session restored. The agent remembers this conversation; use + for a new chat.'));
         scrollDown();
         break;
-      case 'cleared': chat.innerHTML = ''; cards = {}; current = null; showEmpty(); setBusy(false); break;
+      case 'cleared': chat.innerHTML = ''; cards = {}; pending = []; readingCount = 0; renderPending(); current = null; showEmpty(); setBusy(false); break;
     }
   };
 
@@ -383,11 +529,49 @@
   function submit() {
     if (busy) { send({ type: 'stop' }); return; }
     var text = input.value.trim();
-    if (!text) return;
+    if (!text && !pending.length) return;
+    if (readingCount > 0) { attError('Still reading an attachment, send again in a moment.'); return; }
+    var atts = pending; pending = []; renderPending();
     input.value = ''; autosize();
-    addUser(text); setBusy(true); startAssistant(); setStatus('Thinking...');
-    send({ type: 'send', text: text, mode: mode, model: modelSel.value, includeActive: $('inclActive').checked });
+    addUser(text, atts); setBusy(true); startAssistant();
+    setStatus(atts.length ? 'Reading attachments...' : 'Thinking...');
+    send({ type: 'send', text: text || 'Please look at the attached file(s).', mode: mode, model: modelSel.value,
+           includeActive: $('inclActive').checked, attachments: atts.map(function (a) { return a.id; }) });
   }
+
+  // ---------------------------------------------------------------- attach: button, paste, drop
+  $('attachBtn').addEventListener('click', function () { send({ type: 'pickFiles' }); });
+
+  input.addEventListener('paste', function (e) {
+    var cd = e.clipboardData; if (!cd) return;
+    var files = [];
+    for (var i = 0; i < cd.items.length; i++) {
+      var it = cd.items[i];
+      if (it.kind === 'file') { var f = it.getAsFile(); if (f) files.push(f); }
+    }
+    if (files.length) { e.preventDefault(); files.forEach(attachFile); return; }
+    var txt = cd.getData('text/plain');
+    // nothing the page can use (e.g. a screenshot tool's image the browser does not expose), or copied
+    // files that arrive as file:// links: let the IDE read its own clipboard
+    if (!txt || /^(file:\/\/\S+\s*)+$/.test(txt.trim())) {
+      e.preventDefault();
+      readingCount++; renderPending();
+      send({ type: 'pasteFromIde' });
+    }
+  });
+
+  var composer = $('composer'), dragDepth = 0;
+  composer.addEventListener('dragenter', function (e) { e.preventDefault(); dragDepth++; composer.classList.add('drag'); });
+  composer.addEventListener('dragover', function (e) { e.preventDefault(); });
+  composer.addEventListener('dragleave', function () { if (--dragDepth <= 0) { dragDepth = 0; composer.classList.remove('drag'); } });
+  composer.addEventListener('drop', function (e) {
+    e.preventDefault(); dragDepth = 0; composer.classList.remove('drag');
+    var files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) { for (var i = 0; i < files.length; i++) attachFile(files[i]); }
+  });
+  // a file dropped elsewhere in the panel must not replace the page
+  document.addEventListener('dragover', function (e) { e.preventDefault(); });
+  document.addEventListener('drop', function (e) { e.preventDefault(); });
 
   function autosize() { input.style.height = 'auto'; input.style.height = Math.min(160, input.scrollHeight) + 'px'; }
   input.addEventListener('input', autosize);
@@ -395,6 +579,7 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   });
   sendBtn.addEventListener('click', submit);
+  $('actStop').addEventListener('click', function () { if (busy) { send({ type: 'stop' }); setActivity('Stopping'); } });
   $('modeAsk').addEventListener('click', function () { setMode('ask'); send({ type: 'setMode', mode: 'ask' }); });
   $('modeAgent').addEventListener('click', function () { setMode('agent'); send({ type: 'setMode', mode: 'agent' }); });
   modelSel.addEventListener('change', function () { send({ type: 'setModel', model: modelSel.value }); });

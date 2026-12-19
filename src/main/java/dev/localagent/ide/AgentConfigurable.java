@@ -17,6 +17,7 @@ public final class AgentConfigurable implements Configurable {
     private JBTextField model;
     private JBTextField keepAlive;
     private JBTextField numCtx;
+    private JBTextField visionModel;
     private JBCheckBox disableThinking;
     private JBCheckBox includeActive;
     private ComboBox<String> mode;
@@ -34,6 +35,8 @@ public final class AgentConfigurable implements Configurable {
         model = new JBTextField();
         keepAlive = new JBTextField();
         numCtx = new JBTextField();
+        visionModel = new JBTextField();
+        visionModel.getEmptyText().setText("automatic: any installed vision model, e.g. qwen2.5vl:7b");
         disableThinking = new JBCheckBox("Disable thinking mode (much faster with Qwen3; ignored by models without it)");
         includeActive = new JBCheckBox("Attach the active editor file to new messages by default");
         mode = new ComboBox<>(new String[]{"ask", "agent"});
@@ -43,6 +46,7 @@ public final class AgentConfigurable implements Configurable {
                 .addLabeledComponent("Default model:", model)
                 .addLabeledComponent("Keep model loaded (keep_alive):", keepAlive)
                 .addLabeledComponent("Context window (num_ctx tokens, 0 = Ollama default, often only 4096):", numCtx)
+                .addLabeledComponent("Vision model for attached images (used when the chat model cannot see):", visionModel)
                 .addLabeledComponent("Start chats in mode:", mode)
                 .addLabeledComponent("Run commands in IDE Terminal (background = servers only; always = output not visible to the model):", terminal)
                 .addComponent(disableThinking)
@@ -68,6 +72,7 @@ public final class AgentConfigurable implements Configurable {
                 || !model.getText().trim().equals(s.model)
                 || !keepAlive.getText().trim().equals(s.keepAlive)
                 || parseInt(numCtx.getText()) != s.numCtx
+                || !visionModel.getText().trim().equals(s.visionModel == null ? "" : s.visionModel)
                 || disableThinking.isSelected() != s.disableThinking
                 || includeActive.isSelected() != s.includeActiveFile
                 || !String.valueOf(mode.getSelectedItem()).equals(s.defaultMode)
@@ -81,6 +86,7 @@ public final class AgentConfigurable implements Configurable {
         s.model = model.getText().trim();
         s.keepAlive = keepAlive.getText().trim();
         s.numCtx = parseInt(numCtx.getText());
+        s.visionModel = visionModel.getText().trim();
         s.disableThinking = disableThinking.isSelected();
         s.includeActiveFile = includeActive.isSelected();
         s.defaultMode = String.valueOf(mode.getSelectedItem());
@@ -94,6 +100,7 @@ public final class AgentConfigurable implements Configurable {
         model.setText(s.model);
         keepAlive.setText(s.keepAlive);
         numCtx.setText(String.valueOf(s.numCtx));
+        visionModel.setText(s.visionModel == null ? "" : s.visionModel);
         disableThinking.setSelected(s.disableThinking);
         includeActive.setSelected(s.includeActiveFile);
         mode.setSelectedItem(s.defaultMode);
